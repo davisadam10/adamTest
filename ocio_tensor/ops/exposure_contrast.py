@@ -13,6 +13,10 @@ The three styles differ in where the stop-based exposure is applied:
 * ``'video'`` — exposure applied after a video gamma stage (implemented as
   linear multiplication on the input values).
 
+Parameters are stored as ``nn.Parameter`` (with ``requires_grad=False``) so
+that they appear in ``state_dict()`` and can be updated dynamically at runtime
+via :meth:`update` without triggering gradient computation.
+
 All operations are composed from differentiable elementwise PyTorch ops so
 that gradients flow through a full forward pass.
 """
@@ -46,10 +50,12 @@ class ExposureContrastTensorOp(nn.Module):
         # 3. Gamma
         x_out = sign(x'') * |x''|^(1/gamma)      # symmetric power
 
+    Dynamic parameters are stored as non-trainable ``nn.Parameter`` tensors so
+    they show up in :meth:`state_dict` and can be updated in-place after
+    construction via :meth:`update`.
+
     Parameters
     ----------
-    style:
-        Working colour-space: ``'linear'``, ``'log'``, or ``'video'``.
     exposure:
         Exposure adjustment in stops (default ``0.0``).
     contrast:
@@ -58,23 +64,40 @@ class ExposureContrastTensorOp(nn.Module):
         Gamma power applied after contrast (default ``1.0``, i.e. no-op).
     pivot:
         Luminance pivot for the contrast operation (default ``0.18``).
+    log_exposure_step:
+        Step size for one stop in log-encoded data (default ``0.088``,
+        approximately log10(2) for ACEScct/ACEScc-like log).
+    log_mid_gray:
+        Log-encoded value corresponding to mid-grey at 18% (default ``0.435``).
+    style:
+        Working colour-space: ``'linear'``, ``'log'``, or ``'video'``.
 
     Examples
     --------
-    >>> op = ExposureContrastTensorOp('linear', exposure=1.0, contrast=1.2)
+    >>> op = ExposureContrastTensorOp(exposure=1.0, contrast=1.2)
     >>> x = torch.rand(1, 3, 8, 8)
     >>> y = op(x)
     >>> y.shape
     torch.Size([1, 3, 8, 8])
+    >>> op.update(exposure=2.0)          # in-place, no grad recorded
     """
+
+    exposure: nn.Parameter
+    contrast: nn.Parameter
+    gamma_p: nn.Parameter
+    pivot: nn.Parameter
+    log_exposure_step: nn.Parameter
+    log_mid_gray: nn.Parameter
 
     def __init__(
         self,
-        style: str = "linear",
         exposure: float = 0.0,
         contrast: float = 1.0,
         gamma: float = 1.0,
         pivot: float = 0.18,
+        log_exposure_step: float = 0.088,
+        log_mid_gray: float = 0.435,
+        style: str = "linear",
     ) -> None:
         super().__init__()
 
@@ -85,19 +108,69 @@ class ExposureContrastTensorOp(nn.Module):
             )
         self.style = style
 
-        self.register_buffer(
-            "exposure", torch.tensor(float(exposure), dtype=torch.float32)
+        # Store as non-trainable nn.Parameter so they appear in state_dict
+        # and can be updated in-place after construction.
+        self.exposure = nn.Parameter(
+            torch.tensor(float(exposure), dtype=torch.float32),
+            requires_grad=False,
         )
-        self.register_buffer(
-            "contrast", torch.tensor(float(contrast), dtype=torch.float32)
+        self.contrast = nn.Parameter(
+            torch.tensor(float(contrast), dtype=torch.float32),
+            requires_grad=False,
         )
-        self.register_buffer(
-            "gamma_p", torch.tensor(float(gamma), dtype=torch.float32)
+        self.gamma_p = nn.Parameter(
+            torch.tensor(float(gamma), dtype=torch.float32),
+            requires_grad=False,
         )
-        self.register_buffer(
-            "pivot", torch.tensor(float(pivot), dtype=torch.float32)
+        self.pivot = nn.Parameter(
+            torch.tensor(float(pivot), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.log_exposure_step = nn.Parameter(
+            torch.tensor(float(log_exposure_step), dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.log_mid_gray = nn.Parameter(
+            torch.tensor(float(log_mid_gray), dtype=torch.float32),
+            requires_grad=False,
         )
 
+    # ------------------------------------------------------------------
+    # Dynamic update
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def update(
+        self,
+        exposure: Optional[float] = None,
+        contrast: Optional[float] = None,
+        gamma: Optional[float] = None,
+        pivot: Optional[float] = None,
+    ) -> None:
+        """Update one or more grading parameters in-place (no gradient).
+
+        Parameters
+        ----------
+        exposure:
+            New exposure value in stops.  ``None`` → no change.
+        contrast:
+            New contrast multiplier.  ``None`` → no change.
+        gamma:
+            New gamma exponent.  ``None`` → no change.
+        pivot:
+            New contrast pivot.  ``None`` → no change.
+        """
+        if exposure is not None:
+            self.exposure.fill_(float(exposure))
+        if contrast is not None:
+            self.contrast.fill_(float(contrast))
+        if gamma is not None:
+            self.gamma_p.fill_(float(gamma))
+        if pivot is not None:
+            self.pivot.fill_(float(pivot))
+
+    # ------------------------------------------------------------------
+    # Forward pass
     # ------------------------------------------------------------------
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -113,33 +186,37 @@ class ExposureContrastTensorOp(nn.Module):
         torch.Tensor
             Output tensor of the same shape.
         """
-        exposure: torch.Tensor = self.exposure  # type: ignore[attr-defined]
-        contrast: torch.Tensor = self.contrast  # type: ignore[attr-defined]
-        gamma_p: torch.Tensor = self.gamma_p   # type: ignore[attr-defined]
-        pivot: torch.Tensor = self.pivot       # type: ignore[attr-defined]
-
         # --------------------------------------------------
-        # Step 1 — Exposure (in all styles: simple linear gain)
-        # 2^exposure is the standard stop-based gain.
-        exp_gain = torch.pow(
-            torch.tensor(2.0, dtype=x.dtype, device=x.device), exposure
-        )
-        x1 = x * exp_gain
+        # Step 1 — Exposure (in all styles: stop-based linear gain)
+        # 2^exposure is the standard stop-based gain in linear space.
+        # For 'log' style, exposure is applied as an additive shift in log
+        # domain, equivalent to a linear multiplier once exponentiated.
+        if self.style == "log":
+            # Add exposure in log space: x_log += exposure * log_exposure_step
+            x1 = x + self.exposure * self.log_exposure_step
+        else:
+            # Linear and video: multiply by 2^exposure
+            exp_gain = torch.pow(
+                torch.tensor(2.0, dtype=x.dtype, device=x.device),
+                self.exposure,
+            )
+            x1 = x * exp_gain
 
         # --------------------------------------------------
         # Step 2 — Contrast
+        pivot = self.pivot
+        contrast = self.contrast
+
         if self.style == "log":
-            # Log-style contrast: multiplicative in log space
-            # pivot * (x / pivot)^contrast = exp(contrast * log(x/pivot)) * pivot
-            x_norm = (x1 / pivot.clamp(min=_EPS)).clamp(min=_EPS)
-            x2 = pivot * torch.pow(x_norm, contrast)
+            # Log-style contrast: additive wrt log_mid_gray
+            x2 = self.log_mid_gray + (x1 - self.log_mid_gray) * contrast
         else:
             # Linear / video style: affine contrast around pivot
             x2 = pivot + (x1 - pivot) * contrast
 
         # --------------------------------------------------
         # Step 3 — Gamma (symmetric, handles negatives)
-        g = gamma_p.clamp(min=_EPS)
+        g = self.gamma_p.clamp(min=_EPS)
         x3 = torch.sign(x2) * torch.pow(torch.abs(x2).clamp(min=0.0), 1.0 / g)
 
         return x3
@@ -147,8 +224,8 @@ class ExposureContrastTensorOp(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"style={self.style!r}, "
-            f"exposure={self.exposure.item():.4g}, "  # type: ignore[attr-defined]
-            f"contrast={self.contrast.item():.4g}, "  # type: ignore[attr-defined]
-            f"gamma={self.gamma_p.item():.4g}, "      # type: ignore[attr-defined]
-            f"pivot={self.pivot.item():.4g}"           # type: ignore[attr-defined]
+            f"exposure={self.exposure.item():.4g}, "
+            f"contrast={self.contrast.item():.4g}, "
+            f"gamma={self.gamma_p.item():.4g}, "
+            f"pivot={self.pivot.item():.4g}"
         )

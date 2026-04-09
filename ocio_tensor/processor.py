@@ -1,72 +1,34 @@
 """
-ocio_tensor.processor — The top-level ``TensorProcessor`` ``nn.Module``.
+ocio_tensor.processor — Core ``TensorProcessor`` class.
 
-``TensorProcessor`` wraps an ``PyOpenColorIO.Processor`` instance and converts
-its internal op list into a sequential ``nn.ModuleList`` of differentiable
-PyTorch ops.  The resulting module can be used exactly like any other
-``nn.Module``:
+Wraps an OCIO ``Processor`` as a differentiable ``nn.Module`` pipeline.  The
+pipeline is built once from a list of ``nn.Module`` TensorOps returned by the
+best available :class:`~ocio_tensor.extraction.base.OpExtractor` strategy and
+then exposed as a standard ``nn.Sequential``.
 
-* Call it on an NCHW float32 tensor to transform colours.
-* Move it to CUDA with ``.to('cuda')`` or ``.cuda()``.
-* Nest it inside a larger network for end-to-end colour-aware learning.
+Usage::
 
-Op type mapping
----------------
-The extraction strategy (see :mod:`ocio_tensor.extraction`) returns a list of
-op descriptor dicts.  ``TensorProcessor`` maps each dict's ``"type"`` key to
-the appropriate ``nn.Module`` class:
+    import PyOpenColorIO as OCIO
+    from ocio_tensor import TensorProcessor
 
-+---------------------------+--------------------------------------+
-| OCIO op type              | nn.Module class                      |
-+===========================+======================================+
-| ``Matrix``                | :class:`~.ops.MatrixOffsetTensorOp`  |
-| ``Log``                   | :class:`~.ops.LogTensorOp`           |
-| ``AntiLog``               | :class:`~.ops.AntiLogTensorOp`       |
-| ``Exponent``              | :class:`~.ops.ExponentTensorOp`      |
-| ``ExponentWithLinear``    | :class:`~.ops.ExponentTensorOp`      |
-| ``Gamma``                 | :class:`~.ops.GammaTensorOp`         |
-| ``Range``                 | :class:`~.ops.RangeTensorOp`         |
-| ``CDL``                   | :class:`~.ops.CDLTensorOp`           |
-| ``Lut1D``                 | :class:`~.ops.Lut1DTensorOp`         |
-| ``Lut3D``                 | :class:`~.ops.Lut3DTensorOp`         |
-| ``FixedFunction``         | :class:`~.ops.FixedFunctionTensorOp` |
-| ``GradingPrimary``        | :class:`~.ops.GradingPrimaryTensorOp`|
-| ``GradingTone``           | :class:`~.ops.GradingToneTensorOp`  |
-| ``GradingRGBCurve``       | :class:`~.ops.GradingRGBCurveTensorOp`|
-| ``ExposureContrast``      | :class:`~.ops.ExposureContrastTensorOp`|
-+---------------------------+--------------------------------------+
+    config = OCIO.Config.CreateFromEnv()
+    proc   = config.getProcessor("ACEScg", "sRGB")
+    tp     = TensorProcessor(proc, layout="NCHW", device="cuda")
 
-Unknown op types raise a ``ValueError`` unless ``strict=False`` is passed to
-the constructor, in which case they are silently skipped.
+    x = torch.rand(1, 3, 1080, 1920, device="cuda")
+    y = tp(x)          # differentiable
+    y.mean().backward()
 """
 
 from __future__ import annotations
 
 import logging
-import warnings
 from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn as nn
 
-from .extraction import get_extractor, OpExtractor
-from .ops import (
-    MatrixOffsetTensorOp,
-    LogTensorOp,
-    AntiLogTensorOp,
-    ExponentTensorOp,
-    GammaTensorOp,
-    RangeTensorOp,
-    CDLTensorOp,
-    Lut1DTensorOp,
-    Lut3DTensorOp,
-    Lut3DTensorOpCUDA,
-    FixedFunctionTensorOp,
-    GradingPrimaryTensorOp,
-    GradingToneTensorOp,
-    GradingRGBCurveTensorOp,
-    ExposureContrastTensorOp,
-)
+from .extraction import get_extractor
 
 if TYPE_CHECKING:
     import PyOpenColorIO as OCIO  # noqa: F401
@@ -77,228 +39,27 @@ __all__ = ["TensorProcessor"]
 
 
 # ---------------------------------------------------------------------------
-# Op builder: maps descriptor dict → nn.Module instance
+# Module-level LRU instance cache
 # ---------------------------------------------------------------------------
 
-def _build_op(desc: dict, use_cuda_lut: bool = False) -> Optional[nn.Module]:  # noqa: C901
-    """Construct an ``nn.Module`` from an op descriptor dict.
+# Keyed on (fingerprint, layout, device_str, dtype_str).  Simple dict with
+# FIFO eviction at 64 entries.  Not exposed as public API.
+_TP_CACHE: dict[tuple, "TensorProcessor"] = {}
+_TP_CACHE_MAX = 64
 
-    Parameters
-    ----------
-    desc:
-        Op descriptor as returned by an :class:`~ocio_tensor.extraction.OpExtractor`.
-    use_cuda_lut:
-        When ``True``, use :class:`Lut3DTensorOpCUDA` for 3-D LUTs.
 
-    Returns
-    -------
-    nn.Module or None
-        ``None`` is returned for opaque/passthrough descriptors.
-
-    Raises
-    ------
-    ValueError
-        For unrecognised op types when called from a strict ``TensorProcessor``.
-    """
-    op_type: str = desc.get("type", "")
-
-    # ------------------------------------------------------------------ Matrix
-    if op_type == "Matrix":
-        return MatrixOffsetTensorOp(
-            matrix=desc["matrix"],
-            offset=desc["offset"],
-        )
-
-    # ------------------------------------------------------------------ Log
-    if op_type == "Log":
-        return LogTensorOp(
-            log_slope=desc.get("log_slope", [1.0, 1.0, 1.0]),
-            log_offset=desc.get("log_offset", [0.0, 0.0, 0.0]),
-            lin_slope=desc.get("lin_slope", [1.0, 1.0, 1.0]),
-            lin_offset=desc.get("lin_offset", [0.0, 0.0, 0.0]),
-            base=desc.get("base", 2.0),
-        )
-
-    if op_type == "AntiLog":
-        return AntiLogTensorOp(
-            log_slope=desc.get("log_slope", [1.0, 1.0, 1.0]),
-            log_offset=desc.get("log_offset", [0.0, 0.0, 0.0]),
-            lin_slope=desc.get("lin_slope", [1.0, 1.0, 1.0]),
-            lin_offset=desc.get("lin_offset", [0.0, 0.0, 0.0]),
-            base=desc.get("base", 2.0),
-        )
-
-    # ----------------------------------------------------------------- Exponent
-    if op_type in ("Exponent", "ExponentWithLinear"):
-        style = desc.get("style", "basic")
-        # Normalise OCIO style strings to our style names
-        if "linear" in style.lower() or "moncurve" in style.lower():
-            style = "moncurve"
-        else:
-            style = "basic"
-        return ExponentTensorOp(
-            gamma=desc.get("gamma", [1.0, 1.0, 1.0, 1.0]),
-            offset=desc.get("offset", 0.0),
-            style=style,
-            direction=desc.get("direction", "forward"),
-        )
-
-    # ------------------------------------------------------------------ Gamma
-    if op_type == "Gamma":
-        raw_style = str(desc.get("style", "basic")).lower()
-        # Map OCIO style strings
-        if "mirror" in raw_style and "moncurve" in raw_style:
-            style = "moncurve_mirror"
-        elif "moncurve" in raw_style:
-            style = "moncurve"
-        elif "mirror" in raw_style:
-            style = "basic_mirror"
-        elif "pass" in raw_style:
-            style = "basic_pass_thru"
-        else:
-            style = "basic"
-        return GammaTensorOp(
-            gamma=desc.get("gamma", 1.0),
-            offset=desc.get("offset", 0.0),
-            style=style,
-        )
-
-    # ------------------------------------------------------------------ Range
-    if op_type == "Range":
-        return RangeTensorOp(
-            min_in=desc.get("min_in", 0.0),
-            max_in=desc.get("max_in", 1.0),
-            min_out=desc.get("min_out", 0.0),
-            max_out=desc.get("max_out", 1.0),
-            style=desc.get("style", "clamp"),
-        )
-
-    # -------------------------------------------------------------------- CDL
-    if op_type == "CDL":
-        return CDLTensorOp(
-            slope=desc.get("slope", [1.0, 1.0, 1.0]),
-            offset=desc.get("offset", [0.0, 0.0, 0.0]),
-            power=desc.get("power", [1.0, 1.0, 1.0]),
-            saturation=desc.get("saturation", 1.0),
-            style=desc.get("style", "asc_cdl"),
-        )
-
-    # ------------------------------------------------------------------ Lut1D
-    if op_type == "Lut1D":
-        import numpy as np
-        return Lut1DTensorOp(
-            lut_data=np.asarray(desc["lut"], dtype=np.float32),
-            input_min=desc.get("input_min", 0.0),
-            input_max=desc.get("input_max", 1.0),
-            half_domain=bool(desc.get("half_domain", False)),
-        )
-
-    # ------------------------------------------------------------------ Lut3D
-    if op_type == "Lut3D":
-        import numpy as np
-        lut_data = np.asarray(desc["lut"], dtype=np.float32)
-        size = int(desc["grid_size"])
-        if use_cuda_lut:
-            return Lut3DTensorOpCUDA(lut_data=lut_data, size=size)
-        return Lut3DTensorOp(lut_data=lut_data, size=size)
-
-    # ---------------------------------------------------------- FixedFunction
-    if op_type == "FixedFunction":
-        try:
-            return FixedFunctionTensorOp(
-                style=desc.get("style", ""),
-                params=desc.get("params", []),
-            )
-        except NotImplementedError as exc:
-            warnings.warn(str(exc), stacklevel=3)
-            return None
-
-    # --------------------------------------------------------- GradingPrimary
-    if op_type == "GradingPrimary":
-        return GradingPrimaryTensorOp(
-            style=desc.get("style", "log"),
-            params=desc.get("params") or {},
-        )
-
-    # ------------------------------------------------------------ GradingTone
-    if op_type == "GradingTone":
-        return GradingToneTensorOp(
-            style=desc.get("style", "log"),
-            params=desc.get("params") or {},
-        )
-
-    # -------------------------------------------------------- GradingRGBCurve
-    if op_type == "GradingRGBCurve":
-        return GradingRGBCurveTensorOp(
-            style=desc.get("style", "log"),
-            curves=desc.get("curves") or {},
-        )
-
-    # ------------------------------------------------------ ExposureContrast
-    if op_type == "ExposureContrast":
-        return ExposureContrastTensorOp(
-            style=desc.get("style", "linear"),
-            exposure=float(desc.get("exposure", 0.0)),
-            contrast=float(desc.get("contrast", 1.0)),
-            gamma=float(desc.get("gamma", 1.0)),
-            pivot=float(desc.get("pivot", 0.18)),
-        )
-
-    # ------------------------------------------------- Opaque CPU passthrough
-    if op_type == "__opaque_cpu__":
-        log.warning(
-            "TensorProcessor: opaque OCIO CPU processor encountered. "
-            "This op is not differentiable and will be wrapped in a "
-            "non-differentiable passthrough layer."
-        )
-        cpu_proc = desc.get("cpu_processor")
-        if cpu_proc is not None:
-            return _OpaqueCPUPassthrough(cpu_proc)
+def _get_fingerprint(processor) -> Optional[str]:
+    """Return the processor fingerprint string, or a fallback key."""
+    try:
+        return str(processor.getOpFingerprint())
+    except AttributeError:
+        pass
+    try:
+        group = processor.createGroupTransform()
+        n = group.getNumTransforms()
+        return f"__legacy_n{n}__"
+    except Exception:  # noqa: BLE001
         return None
-
-    return None  # caller decides whether to raise
-
-
-# ---------------------------------------------------------------------------
-# Opaque CPU passthrough (non-differentiable fallback)
-# ---------------------------------------------------------------------------
-
-class _OpaqueCPUPassthrough(nn.Module):
-    """Non-differentiable wrapper around an OCIO CPU processor.
-
-    Used only as a last resort when no structured op data can be extracted.
-    Gradients *do not* flow through this layer.
-    """
-
-    def __init__(self, cpu_processor) -> None:  # noqa: ANN001
-        super().__init__()
-        self._cpu = cpu_processor
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        import numpy as np
-
-        device = x.device
-        dtype = x.dtype
-        x_np = x.detach().cpu().numpy()
-        B, C, H, W = x_np.shape
-
-        out = np.empty_like(x_np)
-        for b in range(B):
-            # OCIO applyRGB expects HWC layout with 3 channels
-            frame = x_np[b].transpose(1, 2, 0)  # (H, W, C)
-            if C == 3:
-                rgb = frame.reshape(-1, 3).astype(np.float32)
-                result = np.array(
-                    [self._cpu.applyRGB(list(px)) for px in rgb], dtype=np.float32
-                ).reshape(H, W, 3)
-            else:
-                result = frame  # pass through unknown channel counts
-            out[b] = result.transpose(2, 0, 1)
-
-        return torch.from_numpy(out).to(device=device, dtype=dtype)
-
-    def extra_repr(self) -> str:
-        return "mode=opaque_cpu_passthrough (not differentiable)"
 
 
 # ---------------------------------------------------------------------------
@@ -308,8 +69,8 @@ class _OpaqueCPUPassthrough(nn.Module):
 class TensorProcessor(nn.Module):
     """Differentiable ``nn.Module`` pipeline built from an OCIO processor.
 
-    Converts a ``PyOpenColorIO.Processor`` into a sequential list of
-    differentiable PyTorch ops.  All colour-science coefficients are stored as
+    Converts a ``PyOpenColorIO.Processor`` into an ``nn.Sequential`` of
+    differentiable TensorOps.  All colour-science coefficients are stored as
     non-trainable buffers so that ``to(device)`` / ``to(dtype)`` work as
     expected, and gradients flow through the entire forward computation.
 
@@ -317,28 +78,32 @@ class TensorProcessor(nn.Module):
     ----------
     processor:
         A ``PyOpenColorIO.Processor`` instance.
-    extractor:
-        Optional custom :class:`~ocio_tensor.extraction.OpExtractor`.  When
-        ``None`` (default), :func:`~ocio_tensor.extraction.get_extractor` is
-        called to auto-select the best available strategy.
-    strict:
-        When ``True`` (default), raise :exc:`ValueError` for any op type that
-        cannot be mapped to a differentiable module.  When ``False``, unknown
-        ops are silently skipped.
-    use_cuda_lut:
-        When ``True``, prefer :class:`~.ops.Lut3DTensorOpCUDA` (tetrahedral
-        interpolation) for 3-D LUT ops.  Requires the optional CUDA extension.
-        Falls back gracefully to trilinear when unavailable.
+    layout:
+        Tensor layout: ``'NCHW'`` (default) or ``'NHWC'``.  When ``'NHWC'``,
+        the input is permuted to ``NCHW`` before processing and back afterward.
+    device:
+        Move the module to this device after construction.
+    dtype:
+        Cast all buffers to this dtype after construction.
+
+    Attributes
+    ----------
+    pipeline : nn.Sequential
+        The ordered sequence of TensorOp modules.
+    layout : str
+        Tensor layout used by the ``forward`` method.
+    fingerprint : str | None
+        OCIO processor fingerprint for repr / cache keying.
 
     Examples
     --------
     >>> import PyOpenColorIO as OCIO
     >>> import torch
-    >>> import ocio_tensor
+    >>> from ocio_tensor import TensorProcessor
     >>>
     >>> config = OCIO.Config.CreateFromEnv()
     >>> proc = config.getProcessor("ACEScg", "sRGB")
-    >>> tp = ocio_tensor.TensorProcessor(proc)
+    >>> tp = TensorProcessor(proc)
     >>>
     >>> x = torch.rand(1, 3, 256, 256)
     >>> y = tp(x)               # forward pass
@@ -347,73 +112,180 @@ class TensorProcessor(nn.Module):
 
     def __init__(
         self,
-        processor: "OCIO.Processor",
-        extractor: Optional[OpExtractor] = None,
-        strict: bool = True,
-        use_cuda_lut: bool = False,
+        processor,
+        layout: str = "NCHW",
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
     ) -> None:
         super().__init__()
 
-        if extractor is None:
-            extractor = get_extractor()
+        if layout not in ("NCHW", "NHWC"):
+            raise ValueError(f"layout must be 'NCHW' or 'NHWC', got {layout!r}")
+        self.layout = layout
 
-        descriptors = extractor.extract(processor)
+        # Resolve fingerprint for caching / repr.
+        self.fingerprint: Optional[str] = _get_fingerprint(processor)
 
-        ops: list[nn.Module] = []
-        for i, desc in enumerate(descriptors):
-            op_type = desc.get("type", "<unknown>")
-            try:
-                module = _build_op(desc, use_cuda_lut=use_cuda_lut)
-            except Exception as exc:
-                if strict:
-                    raise ValueError(
-                        f"TensorProcessor: failed to build op #{i} (type={op_type!r}): {exc}"
-                    ) from exc
-                warnings.warn(
-                    f"TensorProcessor: skipping op #{i} (type={op_type!r}): {exc}",
-                    stacklevel=2,
-                )
-                continue
+        # Extract ops using the best available extractor.
+        extractor = get_extractor()
+        log.debug("TensorProcessor: using %s", type(extractor).__name__)
 
-            if module is None:
-                if strict and op_type not in ("__opaque_cpu__",):
-                    raise ValueError(
-                        f"TensorProcessor: unrecognised op type {op_type!r} at index {i}."
-                    )
-                if module is None:
-                    log.debug("Skipping op %d (type=%r): no module built.", i, op_type)
-                continue
+        try:
+            ops: list[nn.Module] = extractor.extract(processor)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "TensorProcessor: op extraction failed (%s); building empty pipeline.", exc
+            )
+            ops = []
 
-            ops.append(module)
-            log.debug("Built op %d: %r → %s", i, op_type, type(module).__name__)
+        self.pipeline: nn.Sequential = nn.Sequential(*ops)
 
-        self.ops = nn.ModuleList(ops)
+        # Move to device / dtype if specified.
+        if device is not None:
+            self.to(device=device)
+        if dtype is not None:
+            self.to(dtype=dtype)
 
     # ------------------------------------------------------------------
     # nn.Module interface
     # ------------------------------------------------------------------
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply the full OCIO colour transform pipeline to *x*.
+        """Apply the OCIO colour transform pipeline to *x*.
 
         Parameters
         ----------
         x:
-            Input tensor of shape ``(B, C, H, W)`` where ``C`` is 3 (or 4
-            for ops that support alpha).  Values should typically be in the
-            range expected by the source colour space.
+            Input image tensor.
+            * ``NCHW`` layout: shape ``(B, 3, H, W)``.
+            * ``NHWC`` layout: shape ``(B, H, W, 3)``.
 
         Returns
         -------
         torch.Tensor
-            Output tensor of the same shape, in the target colour space.
+            Output tensor of the same shape as *x*.
         """
-        for op in self.ops:
-            x = op(x)
+        nhwc = self.layout == "NHWC"
+
+        if nhwc:
+            x = x.permute(0, 3, 1, 2)  # NHWC → NCHW
+
+        x = self.pipeline(x)
+
+        if nhwc:
+            x = x.permute(0, 2, 3, 1)  # NCHW → NHWC
+
         return x
 
     def __len__(self) -> int:
-        return len(self.ops)
+        return len(self.pipeline)
+
+    def __repr__(self) -> str:
+        fp = self.fingerprint or "<unknown>"
+        n_ops = len(self.pipeline)
+        return (
+            f"{type(self).__name__}("
+            f"layout={self.layout!r}, "
+            f"n_ops={n_ops}, "
+            f"fingerprint={fp!r})"
+        )
 
     def extra_repr(self) -> str:
-        return f"num_ops={len(self.ops)}"
+        return (
+            f"layout={self.layout!r}, "
+            f"n_ops={len(self.pipeline)}, "
+            f"fingerprint={self.fingerprint!r}"
+        )
+
+    # ------------------------------------------------------------------
+    # Factory classmethods
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_color_space(
+        cls,
+        config,
+        src: str,
+        dst: str,
+        **kwargs,
+    ) -> "TensorProcessor":
+        """Build a ``TensorProcessor`` for a colour-space conversion.
+
+        Parameters
+        ----------
+        config:
+            A ``PyOpenColorIO.Config`` object.
+        src:
+            Name of the source colour space.
+        dst:
+            Name of the destination colour space.
+        **kwargs:
+            Forwarded to the :class:`TensorProcessor` constructor (e.g.
+            ``layout``, ``device``, ``dtype``).
+
+        Returns
+        -------
+        TensorProcessor
+
+        Examples
+        --------
+        >>> import PyOpenColorIO as OCIO
+        >>> config = OCIO.Config.CreateFromEnv()
+        >>> tp = TensorProcessor.from_color_space(config, "ACEScg", "sRGB")
+        """
+        proc = config.getProcessor(src, dst)
+        return cls(proc, **kwargs)
+
+    @classmethod
+    def from_color_space_cached(
+        cls,
+        config,
+        src: str,
+        dst: str,
+        layout: str = "NCHW",
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> "TensorProcessor":
+        """Like :meth:`from_color_space` but caches the result by fingerprint.
+
+        Subsequent calls with the same combination (resolved to the same OCIO
+        processor fingerprint) return a cached instance without rebuilding the
+        pipeline.  Cache capacity is 64 entries (FIFO eviction).
+
+        Parameters
+        ----------
+        config:
+            A ``PyOpenColorIO.Config`` object.
+        src:
+            Source colour space name.
+        dst:
+            Destination colour space name.
+        layout:
+            ``'NCHW'`` or ``'NHWC'``.
+        device:
+            Target device.
+        dtype:
+            Target dtype.
+
+        Returns
+        -------
+        TensorProcessor
+        """
+        proc = config.getProcessor(src, dst)
+        fingerprint = _get_fingerprint(proc) or f"{src}\u2192{dst}"
+        device_str = str(device) if device is not None else "cpu"
+        dtype_str = str(dtype) if dtype is not None else "float32"
+
+        cache_key = (fingerprint, layout, device_str, dtype_str)
+        if cache_key in _TP_CACHE:
+            return _TP_CACHE[cache_key]
+
+        tp = cls(proc, layout=layout, device=device, dtype=dtype)
+
+        # Evict oldest entry if cache is full (FIFO)
+        if len(_TP_CACHE) >= _TP_CACHE_MAX:
+            oldest_key = next(iter(_TP_CACHE))
+            del _TP_CACHE[oldest_key]
+
+        _TP_CACHE[cache_key] = tp
+        return tp

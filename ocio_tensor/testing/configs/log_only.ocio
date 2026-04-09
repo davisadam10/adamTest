@@ -1,0 +1,60 @@
+ocio_profile_version: 2
+
+environment: {}
+
+search_path: ""
+
+strictparsing: false
+
+roles:
+  default: scene_linear
+  scene_linear: scene_linear
+  reference: scene_linear
+
+file_rules:
+  - !<Rule> {name: Default, colorspace: scene_linear}
+
+colorspaces:
+  - !<ColorSpace>
+    name: scene_linear
+    family: ""
+    equalitygroup: ""
+    bitdepth: 32f
+    description: |
+      Scene-linear reference space.
+    isdata: false
+    allocation: uniform
+    allocationvars: [0, 1]
+
+  - !<ColorSpace>
+    name: acescc
+    family: ACES
+    equalitygroup: ""
+    bitdepth: 32f
+    description: |
+      ACEScc logarithmic colour space.
+
+      ACEScc encoding formula (lin → log):
+        out[c] = logSideSlope * log2(linSideSlope * in[c] + linSideOffset)
+                 + logSideOffset
+
+      Parameters:
+        base:              2
+        logSideSlopeValue: 1/17.52 ≈ 0.057098
+        logSideOffsetValue: 9.72/17.52 ≈ 0.554795
+        linSideSlopeValue: 1.0
+        linSideOffsetValue: 0.0
+
+      Note: the full ACEScc spec includes a lower-segment linear extension
+      (for inputs below 2^-15). This config uses the pure log segment for
+      simplicity, which matches the typical implementation range.
+    isdata: false
+    allocation: uniform
+    allocationvars: [0, 1]
+    from_scene_reference: !<LogAffineTransform>
+      base: 2
+      logSideSlopeValue: [0.057098, 0.057098, 0.057098]
+      logSideOffsetValue: [0.554795, 0.554795, 0.554795]
+      linSideSlopeValue: [1.0, 1.0, 1.0]
+      linSideOffsetValue: [0.0, 0.0, 0.0]
+      direction: forward

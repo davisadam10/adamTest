@@ -1,0 +1,67 @@
+ocio_profile_version: 2
+
+environment: {}
+
+search_path: ""
+
+strictparsing: false
+
+roles:
+  default: acescg
+  scene_linear: acescg
+  reference: acescg
+
+file_rules:
+  - !<Rule> {name: Default, colorspace: acescg}
+
+colorspaces:
+  - !<ColorSpace>
+    name: acescg
+    family: ACES
+    equalitygroup: ""
+    bitdepth: 32f
+    description: |
+      ACEScg (ACES AP1) scene-linear reference colour space.
+    isdata: false
+    allocation: uniform
+    allocationvars: [0, 1]
+
+  - !<ColorSpace>
+    name: srgb_display
+    family: display
+    equalitygroup: ""
+    bitdepth: 32f
+    description: |
+      sRGB display space.  Transforms from ACEScg (AP1 scene-linear) to sRGB
+      display (gamma 2.4 moncurve) in two steps:
+
+      1. AP1 → linear sRGB matrix (ACEScg to linear sRGB)
+         Derived from the ACES CLF / Academy S-2014-006 specification.
+
+         AP1 → sRGB matrix (row-major):
+           1.7048  -0.6224  -0.0824  0
+          -0.1297   1.1403  -0.0106  0
+          -0.0241  -0.1288   1.1529  0
+           0        0        0       1
+
+      2. sRGB transfer function: gamma 2.4 moncurve (ExponentWithLinear)
+         gamma  = 2.4
+         offset = 0.055
+    isdata: false
+    allocation: uniform
+    allocationvars: [0, 1]
+    from_scene_reference: !<GroupTransform>
+      children:
+        # Step 1 — ACEScg (AP1) → linear sRGB
+        - !<MatrixTransform>
+          matrix: [1.704858676, -0.621716021, -0.083142656, 0,
+                   -0.129760576, 1.138399234, -0.008638658, 0,
+                   -0.024001689, -0.128968478, 1.152970167, 0,
+                   0, 0, 0, 1]
+          offset: [0, 0, 0, 0]
+
+        # Step 2 — linear sRGB → sRGB display (moncurve, gamma=2.4, offset=0.055)
+        - !<ExponentWithLinearTransform>
+          gamma: [2.4, 2.4, 2.4, 1]
+          offset: [0.055, 0.055, 0.055, 0]
+          direction: forward

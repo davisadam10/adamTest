@@ -1,0 +1,31 @@
+ocio_profile_version: 2
+
+environment: {}
+
+search_path: ""
+
+strictparsing: false
+
+roles:
+  default: scene_linear
+  scene_linear: scene_linear
+  color_picking: scene_linear
+  color_timing: scene_linear
+  compositing_log: scene_linear
+  data: scene_linear
+  reference: scene_linear
+
+file_rules:
+  - !<Rule> {name: Default, colorspace: scene_linear}
+
+colorspaces:
+  - !<ColorSpace>
+    name: scene_linear
+    family: ""
+    equalitygroup: ""
+    bitdepth: 32f
+    description: |
+      Scene-linear reference space. Identity transform — no processing applied.
+    isdata: false
+    allocation: uniform
+    allocationvars: [0, 1]
