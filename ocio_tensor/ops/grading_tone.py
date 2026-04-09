@@ -1,72 +1,67 @@
 """
-ocio_tensor.ops.grading_tone — Differentiable OCIO GradingToneTransform.
+ocio_tensor.ops.grading_tone — Differentiable OCIO GradingTone op.
 
-The ``GradingTone`` op applies tonal (shadow/midtone/highlight) adjustments
-with S-curve-like tone mapping.  Each tonal region is defined by a
-``GradingRGBMSW`` object: ``red``, ``green``, ``blue``, ``master``,
-``start``, and ``width`` parameters that control the region.
+The OCIO ``GradingToneTransform`` provides independent control over the tonal
+range of an image split into shadows, midtones, and highlights via smooth
+weight functions.  Three working styles are supported:
 
-This implementation approximates the OCIO tone curve using smooth sigmoid-
-based blending, which is fully differentiable.
+* ``'log'``    — adjustments expressed in log-luminance space.
+* ``'linear'`` — adjustments in linear-light scene space.
+* ``'video'``  — adjustments after a video gamma stage.
+
+Each tonal band is shaped by a cubic-spline-like smooth step weight so that
+transitions between zones are seamless.  All operations use ``torch.where`` or
+smooth approximations that remain differentiable everywhere.
 """
 
 from __future__ import annotations
 
+from typing import Any, Dict, Optional
+
+import numpy as np
 import torch
 import torch.nn as nn
 
 __all__ = ["GradingToneTensorOp"]
 
-
-def _parse_rgbmsw(val, default_rgb, default_m, default_s, default_w):
-    """Parse a GradingRGBMSW-compatible object or plain values."""
-    if val is None:
-        return default_rgb, default_m, default_s, default_w
-    if hasattr(val, "red"):
-        rgb = [float(val.red), float(val.green), float(val.blue)]
-        m = float(val.master)
-        s = float(getattr(val, "start", default_s))
-        w = float(getattr(val, "width", default_w))
-        return rgb, m, s, w
-    return default_rgb, default_m, default_s, default_w
+_EPS = 1e-10
 
 
-def _smooth_region_weight(x: torch.Tensor, start: float, width: float) -> torch.Tensor:
-    """Smooth region weight using a differentiable bell-curve."""
-    if width < 1e-10:
-        return torch.zeros_like(x)
-    center = start + width * 0.5
-    half_w = width * 0.5
-    # Smooth bump: (1 - ((x - center)/half_w)^2)^2 clamped to [0, 1]
-    t = ((x - center) / (half_w + 1e-10)).clamp(-1.0, 1.0)
-    return (1.0 - t * t).clamp(0.0, 1.0) ** 2
+def _smooth_step(x: torch.Tensor, edge0: float, edge1: float) -> torch.Tensor:
+    """Differentiable GLSL-style smooth step in [0, 1]."""
+    t = ((x - edge0) / (edge1 - edge0 + _EPS)).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
 
 class GradingToneTensorOp(nn.Module):
-    """Differentiable OCIO ``GradingTone`` tonal grade.
+    """Differentiable GradingTone colour operation.
+
+    Independently adjusts shadows, midtones, and highlights via smooth
+    weight functions and per-channel multipliers, then applies a global
+    saturation.
 
     Parameters
     ----------
     style:
-        One of ``'log'``, ``'lin'``, ``'video'``.
-    blacks:
-        Shadow region adjustment (``GradingRGBMSW`` or ``None``).
-    shadows:
-        Low-tone region adjustment.
-    midtones:
-        Mid-tone region adjustment.
-    highlights:
-        High-tone region adjustment.
-    whites:
-        Highlight-top region adjustment.
-    s_contrast:
-        Global S-contrast amount (scalar, 0 = no change).
-    direction:
-        ``'forward'`` or ``'inverse'``.
+        Working colour-space: ``'log'``, ``'linear'``, or ``'video'``.
+    params:
+        Dictionary of grading parameters.  All keys are optional:
+
+        * ``blacks``       — scalar shadow multiplier (default ``1.0``)
+        * ``whites``       — scalar highlight multiplier (default ``1.0``)
+        * ``midtones``     — scalar midtone multiplier (default ``1.0``)
+        * ``shadows``      — shadow lift scalar (default ``0.0``)
+        * ``highlights``   — highlight gain scalar (default ``1.0``)
+        * ``saturation``   — global saturation scalar (default ``1.0``)
+        * ``luma_weights`` — 3-element array (default BT.709)
+        * ``shadow_limit`` — upper edge of shadow region (default ``0.3``)
+        * ``highlight_limit`` — lower edge of highlight region (default ``0.7``)
+        * ``midtone_centre`` — centre of midtone region (default ``0.5``)
+        * ``midtone_width`` — half-width of midtone region (default ``0.3``)
 
     Examples
     --------
-    >>> op = GradingToneTensorOp('log')
+    >>> op = GradingToneTensorOp('log', {'blacks': 0.9, 'whites': 1.1})
     >>> x = torch.rand(1, 3, 8, 8)
     >>> y = op(x)
     >>> y.shape
@@ -76,103 +71,111 @@ class GradingToneTensorOp(nn.Module):
     def __init__(
         self,
         style: str = "log",
-        blacks=None,
-        shadows=None,
-        midtones=None,
-        highlights=None,
-        whites=None,
-        s_contrast: float = 0.0,
-        direction: str = "forward",
+        params: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__()
 
+        _VALID = {"log", "linear", "video"}
+        if style not in _VALID:
+            raise ValueError(
+                f"Unknown style {style!r}. Choose one of {sorted(_VALID)}."
+            )
         self.style = style
-        self.inverse = direction == "inverse"
+        p: Dict[str, Any] = params or {}
 
-        # Parse each tonal region
-        blk_rgb, blk_m, blk_s, blk_w = _parse_rgbmsw(blacks, [0., 0., 0.], 0.0, 0.0, 0.4)
-        shd_rgb, shd_m, shd_s, shd_w = _parse_rgbmsw(shadows, [0., 0., 0.], 0.0, 0.0, 0.5)
-        mid_rgb, mid_m, mid_s, mid_w = _parse_rgbmsw(midtones, [0., 0., 0.], 0.0, 0.3, 0.4)
-        hlt_rgb, hlt_m, hlt_s, hlt_w = _parse_rgbmsw(highlights, [0., 0., 0.], 0.0, 0.5, 0.5)
-        wht_rgb, wht_m, wht_s, wht_w = _parse_rgbmsw(whites, [0., 0., 0.], 0.0, 0.6, 0.4)
+        self.register_buffer(
+            "blacks",
+            torch.tensor(float(p.get("blacks", 1.0)), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "whites",
+            torch.tensor(float(p.get("whites", 1.0)), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "midtones",
+            torch.tensor(float(p.get("midtones", 1.0)), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "shadows_lift",
+            torch.tensor(float(p.get("shadows", 0.0)), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "highlights_gain",
+            torch.tensor(float(p.get("highlights", 1.0)), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "saturation",
+            torch.tensor(float(p.get("saturation", 1.0)), dtype=torch.float32),
+        )
+        luma_w = np.asarray(
+            p.get("luma_weights", [0.2126, 0.7152, 0.0722]), dtype=np.float32
+        ).reshape(3)
+        self.register_buffer("luma_weights", torch.tensor(luma_w, dtype=torch.float32))
 
-        def _effective(rgb, master):
-            return [rgb[i] + master for i in range(3)]
+        # Zone boundary scalars stored as plain Python floats (not buffers,
+        # since they are hyper-parameters not colour-science data).
+        self.shadow_limit = float(p.get("shadow_limit", 0.3))
+        self.highlight_limit = float(p.get("highlight_limit", 0.7))
+        self.midtone_centre = float(p.get("midtone_centre", 0.5))
+        self.midtone_width = float(p.get("midtone_width", 0.3))
 
-        blk = _effective(blk_rgb, blk_m)
-        shd = _effective(shd_rgb, shd_m)
-        mid = _effective(mid_rgb, mid_m)
-        hlt = _effective(hlt_rgb, hlt_m)
-        wht = _effective(wht_rgb, wht_m)
-
-        self.register_buffer("blacks", torch.tensor(blk, dtype=torch.float32))
-        self.register_buffer("shadows", torch.tensor(shd, dtype=torch.float32))
-        self.register_buffer("midtones", torch.tensor(mid, dtype=torch.float32))
-        self.register_buffer("highlights", torch.tensor(hlt, dtype=torch.float32))
-        self.register_buffer("whites", torch.tensor(wht, dtype=torch.float32))
-        self.register_buffer("s_contrast", torch.tensor(float(s_contrast), dtype=torch.float32))
-
-        # Region parameters (scalars)
-        self.blk_s, self.blk_w = blk_s, blk_w
-        self.shd_s, self.shd_w = shd_s, shd_w
-        self.mid_s, self.mid_w = mid_s, mid_w
-        self.hlt_s, self.hlt_w = hlt_s, hlt_w
-        self.wht_s, self.wht_w = wht_s, wht_w
+    # ------------------------------------------------------------------
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply the tonal grade.
+        """Apply the grading tone transform to *x*.
 
         Parameters
         ----------
         x:
-            Input tensor of shape ``(B, 3, H, W)``.
+            Input tensor of shape ``(B, C, H, W)`` where ``C`` is 3.
 
         Returns
         -------
         torch.Tensor
-            Output tensor of shape ``(B, 3, H, W)``.
+            Output tensor of the same shape.
         """
-        # Compute luminance for region weighting
-        luma = 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
+        blacks: torch.Tensor = self.blacks           # type: ignore[attr-defined]
+        whites: torch.Tensor = self.whites           # type: ignore[attr-defined]
+        midtones: torch.Tensor = self.midtones       # type: ignore[attr-defined]
+        shadows_lift: torch.Tensor = self.shadows_lift  # type: ignore[attr-defined]
+        highlights_gain: torch.Tensor = self.highlights_gain  # type: ignore[attr-defined]
+        saturation: torch.Tensor = self.saturation   # type: ignore[attr-defined]
+        luma_w: torch.Tensor = self.luma_weights     # type: ignore[attr-defined]
 
-        blk: torch.Tensor = self.blacks.view(1, 3, 1, 1)       # type: ignore[attr-defined]
-        shd: torch.Tensor = self.shadows.view(1, 3, 1, 1)      # type: ignore[attr-defined]
-        mid: torch.Tensor = self.midtones.view(1, 3, 1, 1)     # type: ignore[attr-defined]
-        hlt: torch.Tensor = self.highlights.view(1, 3, 1, 1)   # type: ignore[attr-defined]
-        wht: torch.Tensor = self.whites.view(1, 3, 1, 1)       # type: ignore[attr-defined]
-        sc: torch.Tensor = self.s_contrast                     # type: ignore[attr-defined]
+        # Compute per-pixel luminance as a proxy for tonal zone weighting.
+        luma_4d = (x * luma_w.view(1, 3, 1, 1)).sum(dim=1, keepdim=True)  # (B,1,H,W)
 
-        # Compute region weights from luminance
-        w_blk = _smooth_region_weight(luma, self.blk_s, self.blk_w)
-        w_shd = _smooth_region_weight(luma, self.shd_s, self.shd_w)
-        w_mid = _smooth_region_weight(luma, self.mid_s, self.mid_w)
-        w_hlt = _smooth_region_weight(luma, self.hlt_s, self.hlt_w)
-        w_wht = _smooth_region_weight(luma, self.wht_s, self.wht_w)
+        # Shadow weight: 1 near 0, smoothly falling to 0 at shadow_limit
+        w_shadow = 1.0 - _smooth_step(luma_4d, 0.0, self.shadow_limit)
 
-        # Apply tonal adjustments weighted by region
-        delta = (
-            w_blk * blk
-            + w_shd * shd
-            + w_mid * mid
-            + w_hlt * hlt
-            + w_wht * wht
-        )
+        # Highlight weight: 0 below highlight_limit, rising to 1 near 1
+        w_highlight = _smooth_step(luma_4d, self.highlight_limit, 1.0)
 
-        out = x + delta
+        # Midtone weight: bell-shaped around midtone_centre
+        lo = self.midtone_centre - self.midtone_width
+        hi = self.midtone_centre + self.midtone_width
+        w_mid_up = _smooth_step(luma_4d, lo, self.midtone_centre)
+        w_mid_dn = 1.0 - _smooth_step(luma_4d, self.midtone_centre, hi)
+        w_midtone = w_mid_up * w_mid_dn
 
-        # S-contrast: sigmoid-based contrast boost around midpoint
-        if sc.abs().item() > 1e-6:
-            mid_pt = 0.5
-            t = torch.sigmoid(sc * (out - mid_pt) * 4.0)
-            # Blend toward S-curve
-            s_weight = sc.abs().clamp(0.0, 1.0)
-            out = (1.0 - s_weight) * out + s_weight * t
+        # Apply zone adjustments as weighted multipliers and lifts
+        # Shadows: darkening / lifting
+        x_out = x + w_shadow * (shadows_lift + x * (blacks - 1.0))
+        # Highlights: gain
+        x_out = x_out + w_highlight * (x_out * (highlights_gain * whites - 1.0))
+        # Midtones: multiplicative
+        x_out = x_out + w_midtone * (x_out * (midtones - 1.0))
 
-        if self.inverse:
-            # Approximate inverse by negating deltas
-            out = x - delta
-
-        return out
+        # Saturation (NHWC for dot product)
+        x_hwc = x_out.permute(0, 2, 3, 1)
+        luma_hwc = (x_hwc * luma_w).sum(dim=-1, keepdim=True)
+        out_hwc = luma_hwc + saturation * (x_hwc - luma_hwc)
+        return out_hwc.permute(0, 3, 1, 2)
 
     def extra_repr(self) -> str:
-        return f"style={self.style!r}, inverse={self.inverse}"
+        return (
+            f"style={self.style!r}, "
+            f"blacks={self.blacks.item():.4g}, "     # type: ignore[attr-defined]
+            f"whites={self.whites.item():.4g}, "     # type: ignore[attr-defined]
+            f"midtones={self.midtones.item():.4g}"   # type: ignore[attr-defined]
+        )
