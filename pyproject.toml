@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "ocio-tensor"
+version = "0.1.0"
+description = "Differentiable PyTorch wrappers for OpenColorIO color processors"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "opencolorio>=2.3",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "torch>=2.1",
+]
+dev = [
+    "pytest>=7.0",
+    "pytest-benchmark>=4.0",
+    "colour-science>=0.4",
+]
+
+[tool.setuptools.packages.find]
+include = ["ocio_tensor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

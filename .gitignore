@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# OCIO local build artifacts (inside submodule)
+vendor/ocio/build/
+
+# CMake
+CMakeUserPresets.json
+cmake-build-*/
+
+# Benchmark output
+bench.json
+*.benchmark.json
+
+# Test cache
+.pytest_cache/
+.coverage
+htmlcov/
+
+# CUDA JIT cache
+/tmp/torch_extensions/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
