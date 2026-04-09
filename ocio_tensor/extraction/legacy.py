@@ -107,6 +107,26 @@ def _extract_lut3d_data(shader_desc, index: int = 0) -> tuple[np.ndarray | None,
 
 
 # ---------------------------------------------------------------------------
+# Curve parsing helper for GradingRGBCurveTransform
+# ---------------------------------------------------------------------------
+
+def _parse_grading_curve(curve) -> list:
+    """Extract control points from an OCIO GradingBSplineCurve object.
+
+    Returns a list of (x, y) float tuples, or an empty list on failure.
+    """
+    pts = []
+    try:
+        n = curve.getNumControlPoints()
+        for i in range(n):
+            cp = curve.getControlPoint(i)
+            pts.append((float(cp.x), float(cp.y)))
+    except (AttributeError, TypeError):
+        pass
+    return pts
+
+
+# ---------------------------------------------------------------------------
 # Extractor
 # ---------------------------------------------------------------------------
 
@@ -213,6 +233,8 @@ class LegacyExtractor(OpExtractor):
             CDLTensorOp,
             FixedFunctionTensorOp,
             GradingPrimaryTensorOp,
+            GradingToneTensorOp,
+            GradingRGBCurveTensorOp,
             ExposureContrastTensorOp,
             Lut1DTensorOp,
             Lut3DTensorOp,
@@ -370,8 +392,9 @@ class LegacyExtractor(OpExtractor):
             except AttributeError:
                 pass
 
-            direction = _direction_str(m)
-            return ExposureContrastTensorOp(style_key, exposure, contrast, gamma, pivot, direction=direction)
+            return ExposureContrastTensorOp(
+                exposure=exposure, contrast=contrast, gamma=gamma, pivot=pivot, style=style_key
+            )
 
         # ---- Lut1DTransform -----------------------------------------
         if isinstance(m, OCIO.Lut1DTransform):
@@ -411,6 +434,37 @@ class LegacyExtractor(OpExtractor):
                 except Exception:  # noqa: BLE001
                     return UnsupportedOpModule("Lut3DTransform", "Could not extract LUT data")
             return Lut3DTensorOp(lut_data, size)
+
+        # ---- GradingToneTransform -----------------------------------
+        if isinstance(m, OCIO.GradingToneTransform):
+            style_str = str(m.getStyle())
+            if "LOG" in style_str.upper():
+                style_key = "log"
+            elif "LIN" in style_str.upper():
+                style_key = "linear"
+            else:
+                style_key = "video"
+            return GradingToneTensorOp(style_key)
+
+        # ---- GradingRGBCurveTransform --------------------------------
+        if isinstance(m, OCIO.GradingRGBCurveTransform):
+            style_str = str(m.getStyle())
+            if "LOG" in style_str.upper():
+                style_key = "log"
+            elif "LIN" in style_str.upper():
+                style_key = "linear"
+            else:
+                style_key = "video"
+            try:
+                curves = {
+                    "master": _parse_grading_curve(m.getValue().getMasterCurve()),
+                    "red":    _parse_grading_curve(m.getValue().getRedCurve()),
+                    "green":  _parse_grading_curve(m.getValue().getGreenCurve()),
+                    "blue":   _parse_grading_curve(m.getValue().getBlueCurve()),
+                }
+            except AttributeError:
+                curves = {}
+            return GradingRGBCurveTensorOp(style_key, curves)
 
         # ---- Unsupported --------------------------------------------
         type_name = type(m).__name__

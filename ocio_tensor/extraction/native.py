@@ -308,7 +308,9 @@ class NativeExtractor(OpExtractor):
                 pivot = float(desc.getParamDouble("pivot"))
             except (AttributeError, RuntimeError):
                 exposure, contrast, gamma, pivot = 0.0, 1.0, 1.0, 0.18
-            return ExposureContrastTensorOp(style_key, exposure, contrast, gamma, pivot)
+            return ExposureContrastTensorOp(
+                exposure=exposure, contrast=contrast, gamma=gamma, pivot=pivot, style=style_key
+            )
 
         # ---- Unknown ------------------------------------------------
         log.warning("NativeExtractor: unknown op type %r", op_type)
