@@ -124,8 +124,15 @@ class CDLTensorOp(nn.Module):
         # Step 1 — Slope + Offset
         x_sc = s * x + o
 
-        # Step 2 — Power (symmetric around zero)
-        x_pow = torch.sign(x_sc) * torch.pow(torch.abs(x_sc).clamp(min=0.0), p)
+        # Step 2 — Power.
+        # OCIO CDL spec: power is applied only to non-negative (slope*x+offset).
+        # Negative intermediate values are passed through linearly (no power).
+        # This matches OCIO's CDL_NO_CLAMP and ASC_CDL behaviour.
+        x_pow = torch.where(
+            x_sc >= 0,
+            torch.pow(x_sc.clamp(min=0.0), p),
+            x_sc,
+        )
 
         # Step 3 — Saturation in NHWC to simplify the dot product
         # Permute: (B, 3, H, W) → (B, H, W, 3)

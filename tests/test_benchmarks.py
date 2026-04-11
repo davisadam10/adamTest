@@ -60,7 +60,7 @@ def matrix_processor():
     if not config_path.exists():
         pytest.skip(f"matrix_only.ocio not found at {config_path}")
     config = OCIO.Config.CreateFromFile(str(config_path))
-    return config.getProcessor("scene_linear", "acescg")
+    return config.getProcessor("linear", "acescg")
 
 
 # ---------------------------------------------------------------------------

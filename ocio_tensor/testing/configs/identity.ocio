@@ -7,20 +7,20 @@ search_path: ""
 strictparsing: false
 
 roles:
-  default: scene_linear
-  scene_linear: scene_linear
-  color_picking: scene_linear
-  color_timing: scene_linear
-  compositing_log: scene_linear
-  data: scene_linear
-  reference: scene_linear
+  default: linear
+  scene_linear: linear
+  color_picking: linear
+  color_timing: linear
+  compositing_log: linear
+  data: linear
+  reference: linear
 
 file_rules:
-  - !<Rule> {name: Default, colorspace: scene_linear}
+  - !<Rule> {name: Default, colorspace: linear}
 
 colorspaces:
   - !<ColorSpace>
-    name: scene_linear
+    name: linear
     family: ""
     equalitygroup: ""
     bitdepth: 32f

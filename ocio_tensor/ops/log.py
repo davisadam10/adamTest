@@ -103,8 +103,11 @@ class LogTensorOp(nn.Module):
         go = self.log_offset.view(1, -1, 1, 1)  # type: ignore[attr-defined]
 
         arg = ls * x + lo
-        # Clamp before log to avoid -inf / nan (gradient-safe floor)
-        arg = torch.clamp(arg, min=1e-10)
+        # Clamp before log to match OCIO's behaviour: negative/zero inputs are
+        # clamped to the smallest positive float (FLT_MIN ≈ 1.175e-38 for fp32,
+        # DBL_MIN ≈ 2.225e-308 for fp64).  Using dtype-aware tiny keeps fp64
+        # gradcheck working while matching OCIO's CPU output for negative pixels.
+        arg = torch.clamp(arg, min=torch.finfo(x.dtype).tiny)
 
         # log_b(arg) = ln(arg) / ln(base)
         log_val = torch.log(arg) * self._ln_base_inv

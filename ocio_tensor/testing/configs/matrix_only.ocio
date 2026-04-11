@@ -7,16 +7,16 @@ search_path: ""
 strictparsing: false
 
 roles:
-  default: scene_linear
-  scene_linear: scene_linear
-  reference: scene_linear
+  default: linear
+  scene_linear: linear
+  reference: linear
 
 file_rules:
-  - !<Rule> {name: Default, colorspace: scene_linear}
+  - !<Rule> {name: Default, colorspace: linear}
 
 colorspaces:
   - !<ColorSpace>
-    name: scene_linear
+    name: linear
     family: ""
     equalitygroup: ""
     bitdepth: 32f
@@ -32,14 +32,8 @@ colorspaces:
     equalitygroup: ""
     bitdepth: 32f
     description: |
-      ACEScg (ACES AP1) colour space. Connected to scene_linear (AP0) via the
+      ACEScg (ACES AP1) colour space. Connected to linear (AP0) via the
       AP0-to-AP1 matrix transform.
-
-      AP0 → AP1 matrix values (row-major, 4x4):
-        1.6410234  -0.3248033  -0.2364247  0
-       -0.6636629   1.6153316   0.0167563  0
-        0.0117219  -0.0082844   0.9883948  0
-        0           0           0          1
     isdata: false
     allocation: uniform
     allocationvars: [0, 1]

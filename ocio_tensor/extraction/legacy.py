@@ -171,13 +171,12 @@ class LegacyExtractor(OpExtractor):
             log.warning("Could not build GPU shader descriptor: %s", exc)
             shader_desc = None
 
-        # Walk the group transform.
+        # Walk the group transform (OCIO 2.5+: GroupTransform is directly iterable).
         group = processor.createGroupTransform()
         ops: list[nn.Module] = []
         lut3d_index = 0  # track which 3D texture to read next
 
-        for i in range(group.getNumTransforms()):
-            t = group.getTransform(i)
+        for t in group:
             try:
                 op = self._dispatch(t, shader_desc, lut3d_index)
             except Exception as exc:  # noqa: BLE001

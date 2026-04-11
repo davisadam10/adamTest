@@ -7,16 +7,16 @@ search_path: ""
 strictparsing: false
 
 roles:
-  default: scene_linear
-  scene_linear: scene_linear
-  reference: scene_linear
+  default: linear
+  scene_linear: linear
+  reference: linear
 
 file_rules:
-  - !<Rule> {name: Default, colorspace: scene_linear}
+  - !<Rule> {name: Default, colorspace: linear}
 
 colorspaces:
   - !<ColorSpace>
-    name: scene_linear
+    name: linear
     family: ""
     equalitygroup: ""
     bitdepth: 32f
@@ -33,21 +33,6 @@ colorspaces:
     bitdepth: 32f
     description: |
       ACEScc logarithmic colour space.
-
-      ACEScc encoding formula (lin → log):
-        out[c] = logSideSlope * log2(linSideSlope * in[c] + linSideOffset)
-                 + logSideOffset
-
-      Parameters:
-        base:              2
-        logSideSlopeValue: 1/17.52 ≈ 0.057098
-        logSideOffsetValue: 9.72/17.52 ≈ 0.554795
-        linSideSlopeValue: 1.0
-        linSideOffsetValue: 0.0
-
-      Note: the full ACEScc spec includes a lower-segment linear extension
-      (for inputs below 2^-15). This config uses the pure log segment for
-      simplicity, which matches the typical implementation range.
     isdata: false
     allocation: uniform
     allocationvars: [0, 1]

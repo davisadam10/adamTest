@@ -39,10 +39,10 @@ requires_cuda = pytest.mark.skipif(
 CONFIGS_DIR = Path(__file__).parent.parent / "ocio_tensor" / "testing" / "configs"
 
 TEST_CASES = [
-    ("identity.ocio",    "scene_linear", "scene_linear", "Identity passthrough"),
-    ("matrix_only.ocio", "scene_linear", "acescg",       "AP0→AP1 matrix"),
-    ("log_only.ocio",    "scene_linear", "acescc",        "Linear→ACEScc log"),
-    ("aces_mini.ocio",   "acescg",       "srgb_display",  "ACEScg→sRGB display"),
+    ("identity.ocio",    "linear",  "linear",       "Identity passthrough"),
+    ("matrix_only.ocio", "linear",  "acescg",       "AP0→AP1 matrix"),
+    ("log_only.ocio",    "linear",  "acescc",        "Linear→ACEScc log"),
+    ("aces_mini.ocio",   "acescg",  "srgb_display",  "ACEScg→sRGB display"),
 ]
 
 # Small spatial size for speed in gradcheck
