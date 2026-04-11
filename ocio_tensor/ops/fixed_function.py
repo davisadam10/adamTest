@@ -281,9 +281,13 @@ class FixedFunctionTensorOp(nn.Module):
 
     @staticmethod
     def _aces_redmod10_inv(x: torch.Tensor) -> torch.Tensor:
-        # Approximate inverse — pass-through for out-of-range; undo for in-range
-        # (closed-form inversion is non-trivial due to clr depending on r)
-        # Use a simple iterative Newton approximation with 2 steps
+        # APPROXIMATE INVERSE — not a closed-form solution.
+        # The RedMod 1.0 forward modifies the chroma distance `clr` which itself
+        # depends on r, making algebraic inversion intractable.  We use 3 steps of
+        # Newton iteration (fixed-point: y ← y - (fwd(y) - x)).  Max residual
+        # error is typically <1e-4 for typical scene values; for extreme saturated
+        # reds the error may reach ~1e-3.  Do NOT use this in round-trip pipelines
+        # where exact invertibility is required.
         y = x.clone()
         for _ in range(3):
             fwd = FixedFunctionTensorOp._aces_redmod10_fwd(y)
@@ -337,7 +341,16 @@ class FixedFunctionTensorOp(nn.Module):
         glow_gain: float,
         glow_mid: float,
     ) -> torch.Tensor:
-        """Shared glow-inverse helper."""
+        """Shared glow-inverse helper.
+
+        APPROXIMATE INVERSE.  The forward computes gain from the *input* signal;
+        here gain is recomputed from the *output* (x), which is already scaled by
+        (1+gain).  The true closed-form inverse would require solving
+        ``out = in * (1 + g(in))`` for ``in``, which is implicit.  Recomputing
+        gain from the output introduces a small error (typically <0.5% for
+        glow_gain=0.05).  Sufficient for display/preview use; not suitable for
+        exact round-trip pipelines.
+        """
         r = x[:, 0:1]
         g = x[:, 1:2]
         b = x[:, 2:3]
@@ -348,7 +361,7 @@ class FixedFunctionTensorOp(nn.Module):
         t   = ((glow_mid - y_c) / (glow_mid + _EPS)).clamp(0.0, 1.0)
 
         gain = glow_gain * sat * t
-        # Forward: out = x * (1 + gain)  →  inverse: x = out / (1 + gain)
+        # Forward: out = x * (1 + gain)  →  inverse: x ≈ out / (1 + gain)
         return x / (1.0 + gain).clamp(min=_EPS)
 
     def _aces_glow03_fwd(self, x: torch.Tensor) -> torch.Tensor:

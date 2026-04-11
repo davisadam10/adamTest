@@ -107,6 +107,11 @@ class LogTensorOp(nn.Module):
         # clamped to the smallest positive float (FLT_MIN ≈ 1.175e-38 for fp32,
         # DBL_MIN ≈ 2.225e-308 for fp64).  Using dtype-aware tiny keeps fp64
         # gradcheck working while matching OCIO's CPU output for negative pixels.
+        #
+        # Training note: the gradient at this clamp floor is 1/tiny ≈ 8.5e37
+        # (fp32).  If images with sub-zero pixel values enter this op during
+        # backprop, gradients will overflow.  Use upstream gradient clipping
+        # (torch.nn.utils.clip_grad_norm_) when training with unclamped HDR data.
         arg = torch.clamp(arg, min=torch.finfo(x.dtype).tiny)
 
         # log_b(arg) = ln(arg) / ln(base)

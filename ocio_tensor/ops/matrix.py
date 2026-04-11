@@ -84,7 +84,13 @@ class MatrixOffsetTensorOp(nn.Module):
         x_hwc = x.permute(0, 2, 3, 1)
 
         if needs_pad:
-            # Pad channel dim to 4 with zeros
+            # Pad channel dim to 4 with zeros.
+            # OCIO's applyRGB processes 3-channel data by applying only the 3×3
+            # submatrix of M plus the 3-element offset — the 4th (alpha) column of
+            # M is effectively ignored for RGB-only inputs.  Padding with 0 matches
+            # this: M[i,3]*0 = 0, so the 4th column never contributes to the RGB
+            # output regardless of its values.  Do NOT change this to ones without
+            # also masking the 4th column of M, or results will diverge from OCIO.
             pad = x_hwc.new_zeros(B, H, W, 1)
             x_hwc = torch.cat([x_hwc, pad], dim=-1)
 

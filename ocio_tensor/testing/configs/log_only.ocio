@@ -38,8 +38,8 @@ colorspaces:
     allocationvars: [0, 1]
     from_scene_reference: !<LogAffineTransform>
       base: 2
-      logSideSlopeValue: [0.057098, 0.057098, 0.057098]
-      logSideOffsetValue: [0.554795, 0.554795, 0.554795]
-      linSideSlopeValue: [1.0, 1.0, 1.0]
-      linSideOffsetValue: [0.0, 0.0, 0.0]
+      logSideSlope: [0.057098, 0.057098, 0.057098]
+      logSideOffset: [0.554795, 0.554795, 0.554795]
+      linSideSlope: [1.0, 1.0, 1.0]
+      linSideOffset: [0.0, 0.0, 0.0]
       direction: forward

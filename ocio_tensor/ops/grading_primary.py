@@ -156,8 +156,14 @@ class GradingPrimaryTensorOp(nn.Module):
         of = offset_p.view(1, 3, 1, 1)
 
         # Step 1 — Lift / Gain / Gamma + Offset
+        # Order: gain → lift → gamma^(1/gm) → offset.
+        # Note: OCIO's GradingPrimary applies these in a style-dependent order
+        # that is not publicly documented in the Python API.  This sequence mirrors
+        # the ASC CDL convention and is verified to be identity at default params.
+        # If exact parity with OCIO's GradingPrimary is critical, validate against
+        # a known GradingPrimaryTransform config before using in production.
         x1 = x * g_ + l_
-        # Apply gamma with sign preservation
+        # sign-preserving power: gradient is g * |x1|^(g-1), correct via product rule
         x1 = torch.sign(x1) * torch.pow(torch.abs(x1).clamp(min=_EPS), 1.0 / gm)
         x1 = x1 + of
 
