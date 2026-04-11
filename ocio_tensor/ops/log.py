@@ -51,6 +51,8 @@ class LogTensorOp(nn.Module):
     >>> x = torch.tensor([[[[0.18]]]])  # (1,1,1,1) – single pixel, single channel demo
     """
 
+    is_invertible = True
+
     def __init__(
         self,
         log_slope: Union[list, np.ndarray],
@@ -119,6 +121,16 @@ class LogTensorOp(nn.Module):
 
         return gs * log_val + go
 
+    def inverse(self) -> "AntiLogTensorOp":
+        """Return a new AntiLogTensorOp that is the mathematical inverse."""
+        return AntiLogTensorOp(
+            self.log_slope.tolist(),
+            self.log_offset.tolist(),
+            self.lin_slope.tolist(),
+            self.lin_offset.tolist(),
+            base=self.log_base.item(),
+        )
+
     def extra_repr(self) -> str:
         return f"base={self.log_base.item():.4g}"
 
@@ -144,6 +156,8 @@ class AntiLogTensorOp(nn.Module):
     base:
         Logarithm base (default ``2.0``).
     """
+
+    is_invertible = True
 
     def __init__(
         self,
@@ -200,6 +214,16 @@ class AntiLogTensorOp(nn.Module):
         powered = torch.exp(exponent * self._ln_base)
 
         return (powered - lo) / ls
+
+    def inverse(self) -> "LogTensorOp":
+        """Return a new LogTensorOp that is the mathematical inverse."""
+        return LogTensorOp(
+            self.log_slope.tolist(),
+            self.log_offset.tolist(),
+            self.lin_slope.tolist(),
+            self.lin_offset.tolist(),
+            base=self.log_base.item(),
+        )
 
     def extra_repr(self) -> str:
         return f"base={self.log_base.item():.4g}"

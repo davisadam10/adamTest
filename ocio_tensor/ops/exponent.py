@@ -83,6 +83,8 @@ class ExponentTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = True
+
     def __init__(
         self,
         gamma: Union[float, list, np.ndarray],
@@ -180,6 +182,18 @@ class ExponentTensorOp(nn.Module):
             return self._inverse_basic(x) if self.inverse else self._forward_basic(x)
         else:
             return self._inverse_moncurve(x) if self.inverse else self._forward_moncurve(x)
+
+    def inverse(self) -> "ExponentTensorOp":
+        """Return a new ExponentTensorOp with the direction flipped."""
+        direction = "forward" if self.inverse else "inverse"
+        if self.style == "basic":
+            gamma = self.gamma.tolist()     # (4,) list
+            return ExponentTensorOp(gamma=gamma, style="basic", direction=direction)
+        else:  # moncurve
+            gamma = self.gamma.item()
+            offset = self.offset_buf.item()
+            return ExponentTensorOp(gamma=gamma, offset=offset, style="moncurve",
+                                    direction=direction)
 
     def extra_repr(self) -> str:
         inv = ", inverse=True" if self.inverse else ""

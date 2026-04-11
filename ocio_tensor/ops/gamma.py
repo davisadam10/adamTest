@@ -64,11 +64,14 @@ class GammaTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = True
+
     def __init__(
         self,
         gamma: Union[float, list, np.ndarray],
         offset: float = 0.0,
         style: str = "basic",
+        direction: str = "forward",
     ) -> None:
         super().__init__()
 
@@ -85,6 +88,7 @@ class GammaTensorOp(nn.Module):
             )
 
         self.style = style
+        self._is_inverse = direction == "inverse"
 
         g_scalar = float(np.asarray(gamma).flat[0])
         off_scalar = float(offset)
@@ -108,13 +112,29 @@ class GammaTensorOp(nn.Module):
     def _basic(self, x: torch.Tensor) -> torch.Tensor:
         return torch.pow(x.clamp(min=0.0), self.gamma)  # type: ignore[attr-defined]
 
+    def _basic_inv(self, x: torch.Tensor) -> torch.Tensor:
+        g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
+        g_inv = 1.0 / g.clamp(min=1e-10)
+        return torch.pow(x.clamp(min=0.0), g_inv)
+
     def _basic_mirror(self, x: torch.Tensor) -> torch.Tensor:
         g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
         return torch.sign(x) * torch.pow(torch.abs(x).clamp(min=0.0), g)
 
+    def _basic_mirror_inv(self, x: torch.Tensor) -> torch.Tensor:
+        g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
+        g_inv = 1.0 / g.clamp(min=1e-10)
+        return torch.sign(x) * torch.pow(torch.abs(x).clamp(min=0.0), g_inv)
+
     def _basic_pass_thru(self, x: torch.Tensor) -> torch.Tensor:
         g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
         powered = torch.pow(x.clamp(min=0.0), g)
+        return torch.where(x >= 0.0, powered, x)
+
+    def _basic_pass_thru_inv(self, x: torch.Tensor) -> torch.Tensor:
+        g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
+        g_inv = 1.0 / g.clamp(min=1e-10)
+        powered = torch.pow(x.clamp(min=0.0), g_inv)
         return torch.where(x >= 0.0, powered, x)
 
     def _moncurve_pos(self, x: torch.Tensor) -> torch.Tensor:
@@ -128,15 +148,35 @@ class GammaTensorOp(nn.Module):
         linear_out = ls * x
         return torch.where(x >= cutoff, power_out, linear_out)
 
+    def _moncurve_pos_inv(self, x: torch.Tensor) -> torch.Tensor:
+        """Inverse moncurve for the positive branch."""
+        g: torch.Tensor = self.gamma  # type: ignore[attr-defined]
+        off: torch.Tensor = self.offset_buf  # type: ignore[attr-defined]
+        ls: torch.Tensor = self.lin_slope  # type: ignore[attr-defined]
+        cutoff_enc = ls * self.cutoff  # type: ignore[attr-defined]
+
+        power_in = torch.pow(x.clamp(min=0.0), 1.0 / g.clamp(min=1e-10)) * (1.0 + off) - off
+        linear_in = x / ls.clamp(min=1e-10)
+        return torch.where(x >= cutoff_enc, power_in, linear_in)
+
     def _moncurve(self, x: torch.Tensor) -> torch.Tensor:
         """Moncurve: positive branch as above, negatives clamped to 0."""
         pos_result = self._moncurve_pos(x.clamp(min=0.0))
+        return torch.where(x >= 0.0, pos_result, torch.zeros_like(x))
+
+    def _moncurve_inv(self, x: torch.Tensor) -> torch.Tensor:
+        pos_result = self._moncurve_pos_inv(x.clamp(min=0.0))
         return torch.where(x >= 0.0, pos_result, torch.zeros_like(x))
 
     def _moncurve_mirror(self, x: torch.Tensor) -> torch.Tensor:
         """Moncurve for positive, flipped moncurve for negative."""
         pos_result = self._moncurve_pos(x.clamp(min=0.0))
         neg_result = -self._moncurve_pos((-x).clamp(min=0.0))
+        return torch.where(x >= 0.0, pos_result, neg_result)
+
+    def _moncurve_mirror_inv(self, x: torch.Tensor) -> torch.Tensor:
+        pos_result = self._moncurve_pos_inv(x.clamp(min=0.0))
+        neg_result = -self._moncurve_pos_inv((-x).clamp(min=0.0))
         return torch.where(x >= 0.0, pos_result, neg_result)
 
     # ------------------------------------------------------------------
@@ -156,6 +196,15 @@ class GammaTensorOp(nn.Module):
         torch.Tensor
             Output tensor of the same shape.
         """
+        if self._is_inverse:
+            dispatch_inv = {
+                "basic": self._basic_inv,
+                "basic_mirror": self._basic_mirror_inv,
+                "basic_pass_thru": self._basic_pass_thru_inv,
+                "moncurve": self._moncurve_inv,
+                "moncurve_mirror": self._moncurve_mirror_inv,
+            }
+            return dispatch_inv[self.style](x)
         dispatch = {
             "basic": self._basic,
             "basic_mirror": self._basic_mirror,
@@ -165,9 +214,20 @@ class GammaTensorOp(nn.Module):
         }
         return dispatch[self.style](x)
 
+    def inverse(self) -> "GammaTensorOp":
+        """Return a new GammaTensorOp with the direction flipped."""
+        direction = "forward" if self._is_inverse else "inverse"
+        return GammaTensorOp(
+            gamma=self.gamma.item(),  # type: ignore[attr-defined]
+            offset=self.offset_buf.item(),  # type: ignore[attr-defined]
+            style=self.style,
+            direction=direction,
+        )
+
     def extra_repr(self) -> str:
+        inv = ", inverse=True" if self._is_inverse else ""
         return (
             f"gamma={self.gamma.item():.4g}, "  # type: ignore[attr-defined]
             f"offset={self.offset_buf.item():.4g}, "  # type: ignore[attr-defined]
-            f"style={self.style!r}"
+            f"style={self.style!r}{inv}"
         )

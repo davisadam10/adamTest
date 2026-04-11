@@ -48,6 +48,8 @@ class RangeTensorOp(nn.Module):
     tensor([[[[127.5000]]]])
     """
 
+    is_invertible = True
+
     def __init__(
         self,
         min_in: float,

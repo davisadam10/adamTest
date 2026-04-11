@@ -47,6 +47,8 @@ class MatrixOffsetTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = True
+
     def __init__(
         self,
         matrix: Union[list, np.ndarray],
@@ -102,6 +104,14 @@ class MatrixOffsetTensorOp(nn.Module):
 
         # (B, H, W, C) → (B, C, H, W)
         return out_hwc.permute(0, 3, 1, 2)
+
+    def inverse(self) -> "MatrixOffsetTensorOp":
+        """Return a new MatrixOffsetTensorOp that is the mathematical inverse."""
+        M = self.matrix.cpu().numpy()      # (4, 4)
+        b = self.offset.cpu().numpy()      # (4,)
+        M_inv = np.linalg.inv(M)
+        b_inv = -(M_inv @ b)
+        return MatrixOffsetTensorOp(M_inv.flatten().tolist(), b_inv.tolist())
 
     def extra_repr(self) -> str:
         return f"matrix=({self.matrix.shape[0]}×{self.matrix.shape[1]})"
