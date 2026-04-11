@@ -107,6 +107,20 @@ class RangeTensorOp(nn.Module):
         scale = (max_out - min_out) / range_in
         return (x - min_in) * scale + min_out
 
+    def inverse(self) -> "RangeTensorOp":
+        """Return a new RangeTensorOp that is the mathematical inverse.
+
+        Swaps the input and output range bounds so that the inverse maps
+        ``[min_out, max_out] → [min_in, max_in]``.
+        """
+        return RangeTensorOp(
+            min_in=self.min_out.item(),   # type: ignore[attr-defined]
+            max_in=self.max_out.item(),   # type: ignore[attr-defined]
+            min_out=self.min_in.item(),   # type: ignore[attr-defined]
+            max_out=self.max_in.item(),   # type: ignore[attr-defined]
+            style=self.style,
+        )
+
     def extra_repr(self) -> str:
         return (
             f"min_in={self.min_in.item():.4g}, "    # type: ignore[attr-defined]

@@ -32,6 +32,7 @@ from .extraction import get_extractor
 
 if TYPE_CHECKING:
     import PyOpenColorIO as OCIO  # noqa: F401
+    from ocio_tensor.callbacks import DynamicPropertyObserver  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -196,6 +197,88 @@ class TensorProcessor(nn.Module):
             f"n_ops={len(self.pipeline)}, "
             f"fingerprint={self.fingerprint!r}"
         )
+
+    # ------------------------------------------------------------------
+    # Tier 2: Inverse pipeline
+    # ------------------------------------------------------------------
+
+    def inverse(self) -> "TensorProcessor":
+        """Return a new TensorProcessor that applies the inverse transform.
+
+        Each op in the pipeline must be analytically invertible
+        (``op.is_invertible is True``).  The ops are reversed and each one
+        is replaced by its mathematical inverse.
+
+        Returns
+        -------
+        TensorProcessor
+
+        Raises
+        ------
+        ValueError
+            If any op in the pipeline is not analytically invertible.
+        """
+        inv_ops = []
+        for op in reversed(list(self.pipeline)):
+            if not getattr(op, "is_invertible", False):
+                raise ValueError(
+                    f"TensorProcessor.inverse(): op {type(op).__name__!r} is not "
+                    f"analytically invertible (is_invertible=False).  "
+                    f"Use a LUT op with a known inverse or check op type."
+                )
+            inv_ops.append(op.inverse())  # type: ignore[attr-defined]
+
+        from ocio_tensor.serialize import _build_tp
+        inv_fp = f"inv({self.fingerprint})" if self.fingerprint else None
+        return _build_tp(inv_ops, self.layout, inv_fp, None, None)
+
+    # ------------------------------------------------------------------
+    # Tier 2: Serialization
+    # ------------------------------------------------------------------
+
+    def save(self, path) -> None:
+        """Save this pipeline to a ``.pt`` file.
+
+        Delegates to :func:`ocio_tensor.serialize.save_pipeline`.
+        """
+        from ocio_tensor.serialize import save_pipeline
+        save_pipeline(self, path)
+
+    @staticmethod
+    def load(path, device=None, dtype=None) -> "TensorProcessor":
+        """Load a pipeline from a ``.pt`` file.
+
+        Delegates to :func:`ocio_tensor.serialize.load_pipeline`.
+        """
+        from ocio_tensor.serialize import load_pipeline
+        return load_pipeline(path, device=device, dtype=dtype)
+
+    # ------------------------------------------------------------------
+    # Tier 2: Dynamic property callbacks
+    # ------------------------------------------------------------------
+
+    def subscribe_to_param_changes(self, processor) -> "DynamicPropertyObserver":
+        """Create a :class:`~ocio_tensor.callbacks.DynamicPropertyObserver` for
+        this pipeline.
+
+        Call ``observer.sync()`` before each forward pass to pull current OCIO
+        dynamic property values into the pipeline's ExposureContrast ops.
+
+        When Track A is available, you can instead pass
+        ``observer.on_param_changed`` to ``processor.subscribeToParamChanges()``
+        for push-based updates.
+
+        Parameters
+        ----------
+        processor:
+            The OCIO Processor whose dynamic properties should be tracked.
+
+        Returns
+        -------
+        DynamicPropertyObserver
+        """
+        from ocio_tensor.callbacks import make_observer
+        return make_observer(processor, self)
 
     # ------------------------------------------------------------------
     # Factory classmethods

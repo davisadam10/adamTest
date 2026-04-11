@@ -46,6 +46,8 @@ class Lut1DTensorOp(nn.Module):
     input_min: torch.Tensor
     input_max: torch.Tensor
 
+    is_invertible = False  # arbitrary LUT mapping has no closed-form inverse
+
     def __init__(
         self,
         lut_data: np.ndarray,

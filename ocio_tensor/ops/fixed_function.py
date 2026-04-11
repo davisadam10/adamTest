@@ -105,6 +105,8 @@ class FixedFunctionTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = False  # most FixedFunction styles have no differentiable closed-form inverse
+
     def __init__(self, style: str, params: Sequence[float] = ()) -> None:
         super().__init__()
 

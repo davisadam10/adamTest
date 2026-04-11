@@ -82,6 +82,8 @@ class ExposureContrastTensorOp(nn.Module):
     >>> op.update(exposure=2.0)          # in-place, no grad recorded
     """
 
+    is_invertible = True
+
     exposure: nn.Parameter
     contrast: nn.Parameter
     gamma_p: nn.Parameter
@@ -98,6 +100,7 @@ class ExposureContrastTensorOp(nn.Module):
         log_exposure_step: float = 0.088,
         log_mid_gray: float = 0.435,
         style: str = "linear",
+        direction: str = "forward",
     ) -> None:
         super().__init__()
 
@@ -106,7 +109,10 @@ class ExposureContrastTensorOp(nn.Module):
             raise ValueError(
                 f"Unknown style {style!r}. Choose one of {sorted(_VALID)}."
             )
+        if direction not in {"forward", "inverse"}:
+            raise ValueError(f"Unknown direction {direction!r}. Choose 'forward' or 'inverse'.")
         self.style = style
+        self._direction = direction
 
         # Store as non-trainable nn.Parameter so they appear in state_dict
         # and can be updated in-place after construction.
@@ -186,46 +192,73 @@ class ExposureContrastTensorOp(nn.Module):
         torch.Tensor
             Output tensor of the same shape.
         """
-        # --------------------------------------------------
-        # Step 1 — Exposure (in all styles: stop-based linear gain)
-        # 2^exposure is the standard stop-based gain in linear space.
-        # For 'log' style, exposure is applied as an additive shift in log
-        # domain, equivalent to a linear multiplier once exponentiated.
+        if self._direction == "inverse":
+            return self._forward_inverse(x)
+        return self._forward_fwd(x)
+
+    def _forward_fwd(self, x: torch.Tensor) -> torch.Tensor:
+        # Step 1 — Exposure
         if self.style == "log":
-            # Add exposure in log space: x_log += exposure * log_exposure_step
             x1 = x + self.exposure * self.log_exposure_step
         else:
-            # Linear and video: multiply by 2^exposure
             exp_gain = torch.pow(
                 torch.tensor(2.0, dtype=x.dtype, device=x.device),
                 self.exposure,
             )
             x1 = x * exp_gain
 
-        # --------------------------------------------------
         # Step 2 — Contrast
-        pivot = self.pivot
-        contrast = self.contrast
-
         if self.style == "log":
-            # Log-style contrast: additive wrt log_mid_gray
-            x2 = self.log_mid_gray + (x1 - self.log_mid_gray) * contrast
+            x2 = self.log_mid_gray + (x1 - self.log_mid_gray) * self.contrast
         else:
-            # Linear / video style: affine contrast around pivot
-            x2 = pivot + (x1 - pivot) * contrast
+            x2 = self.pivot + (x1 - self.pivot) * self.contrast
 
-        # --------------------------------------------------
-        # Step 3 — Gamma (symmetric, handles negatives)
+        # Step 3 — Gamma (symmetric power)
         g = self.gamma_p.clamp(min=_EPS)
-        x3 = torch.sign(x2) * torch.pow(torch.abs(x2).clamp(min=0.0), 1.0 / g)
+        return torch.sign(x2) * torch.pow(torch.abs(x2).clamp(min=0.0), 1.0 / g)
 
-        return x3
+    def _forward_inverse(self, x: torch.Tensor) -> torch.Tensor:
+        # Inverse Step 3 — undo gamma (apply gamma, not 1/gamma)
+        g = self.gamma_p.clamp(min=_EPS)
+        x2 = torch.sign(x) * torch.pow(torch.abs(x).clamp(min=0.0), g)
+
+        # Inverse Step 2 — undo contrast
+        c = self.contrast.clamp(min=_EPS)
+        if self.style == "log":
+            x1 = self.log_mid_gray + (x2 - self.log_mid_gray) / c
+        else:
+            x1 = self.pivot + (x2 - self.pivot) / c
+
+        # Inverse Step 1 — undo exposure
+        if self.style == "log":
+            return x1 - self.exposure * self.log_exposure_step
+        else:
+            exp_gain = torch.pow(
+                torch.tensor(2.0, dtype=x.dtype, device=x.device),
+                self.exposure,
+            )
+            return x1 / exp_gain.clamp(min=_EPS)
+
+    def inverse(self) -> "ExposureContrastTensorOp":
+        """Return a new ExposureContrastTensorOp that reverses this transform."""
+        return ExposureContrastTensorOp(
+            exposure=self.exposure.item(),          # type: ignore[attr-defined]
+            contrast=self.contrast.item(),          # type: ignore[attr-defined]
+            gamma=self.gamma_p.item(),              # type: ignore[attr-defined]
+            pivot=self.pivot.item(),                # type: ignore[attr-defined]
+            log_exposure_step=self.log_exposure_step.item(),  # type: ignore[attr-defined]
+            log_mid_gray=self.log_mid_gray.item(),  # type: ignore[attr-defined]
+            style=self.style,
+            direction="inverse" if self._direction == "forward" else "forward",
+        )
 
     def extra_repr(self) -> str:
+        inv = f", direction={self._direction!r}" if self._direction != "forward" else ""
         return (
             f"style={self.style!r}, "
-            f"exposure={self.exposure.item():.4g}, "
-            f"contrast={self.contrast.item():.4g}, "
-            f"gamma={self.gamma_p.item():.4g}, "
-            f"pivot={self.pivot.item():.4g}"
+            f"exposure={self.exposure.item():.4g}, "  # type: ignore[attr-defined]
+            f"contrast={self.contrast.item():.4g}, "  # type: ignore[attr-defined]
+            f"gamma={self.gamma_p.item():.4g}, "      # type: ignore[attr-defined]
+            f"pivot={self.pivot.item():.4g}"           # type: ignore[attr-defined]
+            f"{inv}"
         )

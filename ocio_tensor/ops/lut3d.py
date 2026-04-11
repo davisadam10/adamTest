@@ -58,6 +58,8 @@ class Lut3DTensorOp(nn.Module):
 
     lut_volume: torch.Tensor
 
+    is_invertible = False  # arbitrary 3D LUT mapping has no closed-form inverse
+
     def __init__(
         self,
         lut_data: np.ndarray,

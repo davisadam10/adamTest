@@ -183,6 +183,8 @@ class GradingRGBCurveTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = False  # per-channel spline curves have no closed-form inverse
+
     def __init__(
         self,
         style: str = "log",

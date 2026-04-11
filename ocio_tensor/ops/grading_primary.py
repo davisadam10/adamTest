@@ -74,6 +74,8 @@ class GradingPrimaryTensorOp(nn.Module):
     torch.Size([1, 3, 8, 8])
     """
 
+    is_invertible = False  # complex parameter interactions make analytical inversion impractical
+
     def __init__(
         self,
         style: str = "log",
